@@ -1,4 +1,3 @@
-
 FROM python:3.11-slim
 ENV PYTHONUNBUFFERED=1 DEBIAN_FRONTEND=noninteractive
 RUN apt-get update && apt-get install -y --no-install-recommends \
@@ -15,4 +14,4 @@ RUN pip install --no-cache-dir -r requirements.txt \
     && python -m playwright install-deps chromium || true
 COPY . .
 RUN mkdir -p /app/data
-CMD ["python", "bot.py"]
+CMD ["bash", "-c", "if [ -f /app/bot.py ]; then exec python /app/bot.py; elif [ -f /app/Bot.py ]; then exec python /app/Bot.py; else echo 'no bot.py or Bot.py'; ls -la /app; exit 1; fi"]
