@@ -11,7 +11,7 @@ from playwright.async_api import async_playwright
 # ---------------------------------------------------------------------------
 TOKEN = os.getenv("DISCORD_TOKEN", "")
 HIT_USER_ID = int(os.getenv("HIT_USER_ID", "0") or "0")
-PROXY = os.getenv("SPOTIFY_PROXY", "")  # opcional: http://user:pass@ip:port
+PROXY = os.getenv("SPOTIFY_PROXY", "")
 CONCURRENCY = int(os.getenv("SPOTIFY_CONCURRENCY", "2"))
 SPOTIFY_DOMAIN = ".spotify.com"
 DB = Path("/app/data/vault.db")
@@ -23,7 +23,7 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(me
 log = logging.getLogger("sp-bot")
 
 # ---------------------------------------------------------------------------
-# VAULT (SQLite)
+# BASE DE DATOS (SQLite)
 # ---------------------------------------------------------------------------
 def db():
     DB.parent.mkdir(parents=True, exist_ok=True)
@@ -43,7 +43,6 @@ def init_db():
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             cookie_id INTEGER, link TEXT, status TEXT, plan TEXT,
             account TEXT, detail TEXT, ts REAL)""")
-        # migración simple por si faltan columnas en DB vieja
         cols = [r[1] for r in c.execute("PRAGMA table_info(cookies)").fetchall()]
         for name, typ in [("account_country", "TEXT"), ("account_product", "TEXT")]:
             if name not in cols:
@@ -113,7 +112,7 @@ def save_hit(cid, link, status, plan, account, detail):
                   (cid, link, status, plan, account, detail, time.time())); c.commit()
 
 # ---------------------------------------------------------------------------
-# COOKIE PARSER
+# PARSER DE COOKIES
 # ---------------------------------------------------------------------------
 def parse_cookies(text: str) -> dict:
     text = (text or "").strip()
@@ -147,12 +146,11 @@ def parse_cookies(text: str) -> dict:
     return out
 
 # ---------------------------------------------------------------------------
-# FAST VALIDATION — token + /v1/me  (no browser)
+# VALIDACIÓN RÁPIDA (token endpoint, sin navegador)
 # ---------------------------------------------------------------------------
 TOKEN_URL = "https://open.spotify.com/get_access_token?reason=transport&productType=web_player"
 
 async def get_access_token(cookies: dict):
-    """sp_dc → accessToken (webplayer). Devuelve dict o None."""
     sp_dc = cookies.get("sp_dc")
     if not sp_dc:
         return None
@@ -171,7 +169,6 @@ async def get_access_token(cookies: dict):
         return None
 
 async def get_me(access_token: str):
-    """Bearer → perfil: email, country, product (premium/free), display_name, id."""
     h = {"Authorization": f"Bearer {access_token}"}
     try:
         async with httpx.AsyncClient(timeout=20, proxy=PROXY or None) as c:
@@ -184,7 +181,6 @@ async def get_me(access_token: str):
         return None
 
 async def fast_validate(cookies: dict):
-    """Devuelve (ok, info) sin abrir navegador."""
     tok = await get_access_token(cookies)
     if not tok:
         return False, None
@@ -200,7 +196,7 @@ async def fast_validate(cookies: dict):
     return True, info
 
 # ---------------------------------------------------------------------------
-# PLAYWRIGHT CHECKER (join Family)
+# CHECKER (Playwright — join Family)
 # ---------------------------------------------------------------------------
 FULL_PATTERNS = [
     "family plan you tried to join is full",
@@ -219,7 +215,7 @@ JOINED_PATTERNS = [
 ]
 NEEDS_ADDRESS_PATTERNS = [
     "confirm your address", "confirma tu dirección", "enter your address",
-    "ingresa tu dirección", "address",
+    "ingresa tu dirección",
 ]
 ALREADY_PATTERNS = [
     "already a member", "already in this plan", "ya eres miembro",
@@ -233,12 +229,10 @@ TWELVE_MONTH_PATTERNS = [
     "12 months", "12 meses", "can't join a different family",
     "can't join a different family or duo",
 ]
-COUNTRY_PATTERNS = [
-    "country", "país", "region", "región", "different country",
-]
+COUNTRY_PATTERNS = ["country", "país", "region", "región", "different country"]
 QR_PATTERNS = [
-    "scan the qr", "escanear el código", "qr code", "verification required",
-    "verificación requerida",
+    "scan the qr", "escanear el código", "qr code",
+    "verification required", "verificación requerida",
 ]
 
 async def _body(page) -> str:
@@ -248,20 +242,13 @@ async def _body(page) -> str:
         return ""
 
 async def check_link(browser, cookies: dict, url: str, address: str | None = None):
-    """
-    Returns dict: status, detail, plan, account, country, product, final_url
-    status: joined | full | expired | invalid_cookie | already_member |
-            cant_join | twelve_month | country_mismatch | qr_required |
-            needs_address | unknown | error
-    """
     out = {"status": "unknown", "detail": "", "plan": None,
            "account": None, "country": None, "product": None, "final_url": None}
 
-    # 1. fast pre-check (si la cookie está muerta, no abrimos browser)
     ok, info = await fast_validate(cookies)
     if not ok:
         out["status"] = "invalid_cookie"
-        out["detail"] = "sp_dc invalid/expired (get_access_token failed)"
+        out["detail"] = "sp_dc inválido o expirado"
         return out
     out["account"] = info.get("email")
     out["country"] = info.get("country")
@@ -287,26 +274,24 @@ async def check_link(browser, cookies: dict, url: str, address: str | None = Non
 
         if "/login" in page.url or "/signup" in page.url:
             out["status"] = "invalid_cookie"
-            out["detail"] = "Redirected to login"
+            out["detail"] = "Redirigido a login (cookie muerta)"
             return out
 
         body = await _body(page)
-
-        # Detectar errores tempranos en la landing
         if any(p in body for p in FULL_PATTERNS):
-            out["status"] = "full"; out["detail"] = "Plan full (landing)"; return out
+            out["status"] = "full"; out["detail"] = "Plan lleno"; return out
         if any(p in body for p in EXPIRED_PATTERNS):
-            out["status"] = "expired"; out["detail"] = "Link expired/invalid (landing)"; return out
+            out["status"] = "expired"; out["detail"] = "Link expirado"; return out
         if any(p in body for p in ALREADY_PATTERNS):
-            out["status"] = "already_member"; out["plan"] = "Family"; out["detail"] = "Already in a plan"; return out
+            out["status"] = "already_member"; out["plan"] = "Family"
+            out["detail"] = "Ya está en un plan"; return out
         if any(p in body for p in TWELVE_MONTH_PATTERNS):
-            out["status"] = "twelve_month"; out["detail"] = "12-month Family/Duo restriction"; return out
+            out["status"] = "twelve_month"; out["detail"] = "Restricción de 12 meses"; return out
         if any(p in body for p in CANT_JOIN_PATTERNS):
-            out["status"] = "cant_join"; out["detail"] = "You can't join this plan"; return out
+            out["status"] = "cant_join"; out["detail"] = "No puedes unirte a este plan"; return out
         if any(p in body for p in QR_PATTERNS):
-            out["status"] = "qr_required"; out["detail"] = "QR verification required"; return out
+            out["status"] = "qr_required"; out["detail"] = "Requiere verificación QR"; return out
 
-        # Buscar botón Accept
         accept = None
         for sel in [
             "button:has-text('Accept invite')", "button:has-text('Aceptar invitación')",
@@ -320,8 +305,8 @@ async def check_link(browser, cookies: dict, url: str, address: str | None = Non
 
         if accept is None:
             if any(p in body for p in NEEDS_ADDRESS_PATTERNS):
-                out["status"] = "needs_address"; out["detail"] = "Address step (no accept button)"; return out
-            out["detail"] = "No accept button found"
+                out["status"] = "needs_address"; out["detail"] = "Pide dirección"; return out
+            out["detail"] = "No se encontró botón de aceptar"
             return out
 
         await accept.click(timeout=10000)
@@ -329,7 +314,6 @@ async def check_link(browser, cookies: dict, url: str, address: str | None = Non
         out["final_url"] = page.url
         body = await _body(page)
 
-        # Confirmación de cuenta
         yes_btn = page.locator("button:has-text('Yes, continue'), button:has-text('Sí, continuar'), button:has-text('Yes')").first
         if await yes_btn.count() > 0:
             try:
@@ -338,7 +322,6 @@ async def check_link(browser, cookies: dict, url: str, address: str | None = Non
             except Exception:
                 pass
 
-        # Paso de dirección
         addr_input = page.locator(
             "input[name='address'], input[placeholder*='address' i], input[placeholder*='dirección' i], "
             "input[placeholder*='street' i], input[placeholder*='calle' i]"
@@ -351,42 +334,42 @@ async def check_link(browser, cookies: dict, url: str, address: str | None = Non
                 await page.wait_for_timeout(5000)
                 body = await _body(page)
 
-        # Re-evaluar
         if any(p in body for p in JOINED_PATTERNS):
-            out["status"] = "joined"; out["plan"] = "Family"; out["detail"] = "Joined Family plan"
+            out["status"] = "joined"; out["plan"] = "Family"
+            out["detail"] = "Unido al plan Familiar"
         elif any(p in body for p in FULL_PATTERNS):
-            out["status"] = "full"; out["detail"] = "Plan full"
+            out["status"] = "full"; out["detail"] = "Plan lleno"
         elif any(p in body for p in EXPIRED_PATTERNS):
-            out["status"] = "expired"; out["detail"] = "Link expired"
+            out["status"] = "expired"; out["detail"] = "Link expirado"
         elif any(p in body for p in TWELVE_MONTH_PATTERNS):
-            out["status"] = "twelve_month"; out["detail"] = "12-month restriction"
+            out["status"] = "twelve_month"; out["detail"] = "Restricción de 12 meses"
         elif any(p in body for p in CANT_JOIN_PATTERNS):
-            out["status"] = "cant_join"; out["detail"] = "Can't join this plan"
+            out["status"] = "cant_join"; out["detail"] = "No puedes unirte"
         elif any(p in body for p in QR_PATTERNS):
-            out["status"] = "qr_required"; out["detail"] = "QR verification required"
+            out["status"] = "qr_required"; out["detail"] = "Requiere QR"
         elif any(p in body for p in COUNTRY_PATTERNS) and "address" not in body:
-            out["status"] = "country_mismatch"; out["detail"] = "Country/region mismatch"
+            out["status"] = "country_mismatch"; out["detail"] = "País no coincide"
         elif any(p in body for p in NEEDS_ADDRESS_PATTERNS) and not address:
-            out["status"] = "needs_address"; out["detail"] = "Address confirmation required"
+            out["status"] = "needs_address"; out["detail"] = "Pide dirección"
         elif any(p in body for p in ALREADY_PATTERNS):
-            out["status"] = "already_member"; out["plan"] = "Family"; out["detail"] = "Already member"
+            out["status"] = "already_member"; out["plan"] = "Family"
+            out["detail"] = "Ya es miembro"
         else:
-            # Fallback: inspeccionar respuestas de red
             for resp in join_responses:
                 try:
                     st = resp.status
                     txt = (await resp.text()).lower()
                     if st in (200, 201, 204) and "full" not in txt:
                         out["status"] = "joined"; out["plan"] = "Family"
-                        out["detail"] = f"Join API OK (HTTP {st})"; break
+                        out["detail"] = f"Join OK (HTTP {st})"; break
                     if "full" in txt or st in (409, 403):
-                        out["status"] = "full"; out["detail"] = f"Join API failed (HTTP {st})"; break
+                        out["status"] = "full"; out["detail"] = f"Join falló (HTTP {st})"; break
                     if "12 months" in txt or "twelve" in txt:
-                        out["status"] = "twelve_month"; out["detail"] = "12-month restriction"; break
+                        out["status"] = "twelve_month"; out["detail"] = "Restricción 12 meses"; break
                 except Exception:
                     pass
             if out["status"] == "unknown":
-                out["detail"] = "Unrecognized result"
+                out["detail"] = "Resultado no reconocido"
         return out
     except Exception as e:
         out["status"] = "error"; out["detail"] = str(e); return out
@@ -440,10 +423,10 @@ def build_embed(cid, name, link, r):
         timestamp=discord.utils.utcnow())
     embed.add_field(name="Plan", value=r.get("plan") or "Family", inline=True)
     embed.add_field(name="Cookie", value=f"#{cid} `{name}`", inline=True)
-    if r.get("account"): embed.add_field(name="Account", value=r["account"], inline=True)
-    if r.get("country"): embed.add_field(name="Country", value=r["country"], inline=True)
-    if r.get("product"): embed.add_field(name="Product", value=r["product"], inline=True)
-    embed.add_field(name="Invite", value=f"```{link[:180]}```", inline=False)
+    if r.get("account"): embed.add_field(name="Cuenta", value=r["account"], inline=True)
+    if r.get("country"): embed.add_field(name="País", value=r["country"], inline=True)
+    if r.get("product"): embed.add_field(name="Producto", value=r["product"], inline=True)
+    embed.add_field(name="Invitación", value=f"```{link[:180]}```", inline=False)
     return embed
 
 async def notify_hit(cid, name, link, r, source_user=None):
@@ -451,7 +434,7 @@ async def notify_hit(cid, name, link, r, source_user=None):
     targets = []
     if HIT_USER_ID:
         try: targets.append(await bot.fetch_user(HIT_USER_ID))
-        except Exception as e: log.warning(f"no HIT_USER_ID user: {e}")
+        except Exception as e: log.warning(f"no HIT_USER_ID: {e}")
     elif source_user:
         targets.append(source_user)
     else:
@@ -461,165 +444,196 @@ async def notify_hit(cid, name, link, r, source_user=None):
         except Exception: pass
     for t in targets:
         try: await t.send(embed=embed)
-        except Exception as e: log.warning(f"DM failed to {t}: {e}")
+        except Exception as e: log.warning(f"DM failed: {e}")
 
 # ---------------------------------------------------------------------------
-# MODAL
+# VISTAS / BOTONES (panel en español)
 # ---------------------------------------------------------------------------
-class AddCookieModal(discord.ui.Modal, title="Add Spotify Cookie"):
-    name_input = discord.ui.TextInput(label="Name", placeholder="acc1", max_length=64)
-    cookie_input = discord.ui.TextInput(
-        label="Cookie (Netscape / JSON / sp_dc=...; sp_key=...)",
-        style=discord.TextStyle.paragraph, max_length=4000)
-
-    async def on_submit(self, interaction):
-        cookies = parse_cookies(self.cookie_input.value)
-        if not cookies:
-            await interaction.response.send_message("❌ Could not parse cookies", ephemeral=True); return
-        ok, info = await fast_validate(cookies)
-        if not ok:
-            await interaction.response.send_message("❌ Cookie invalid (sp_dc failed token check)", ephemeral=True); return
-        cid = add_cookie(self.name_input.value.strip(), cookies,
-                         email=info.get("email"), country=info.get("country"),
-                         product=info.get("product"))
-        await interaction.response.send_message(
-            f"✅ Cookie `#{cid}` `{self.name_input.value}` added\n"
-            f"📧 `{info.get('email')}` · 🌍 `{info.get('country')}` · 🎫 `{info.get('product')}`",
-            ephemeral=True)
-
-# ---------------------------------------------------------------------------
-# COMMANDS
-# ---------------------------------------------------------------------------
-@tree.command(name="addcookie", description="Add Spotify session cookie")
-async def addcookie(interaction: discord.Interaction):
-    await interaction.response.send_modal(AddCookieModal())
-
-@tree.command(name="vault", description="List cookies")
-async def vault_cmd(interaction: discord.Interaction):
+def build_vault_embed():
     items = list_cookies()
     if not items:
-        await interaction.response.send_message("Vault empty. Use `/addcookie`.", ephemeral=True); return
+        return discord.Embed(
+            title="📭 Vault vacío",
+            description="No hay cookies guardadas. Usa el botón **➕ Agregar Cookie**.",
+            color=0x6B7280)
     lines = []
     for c in items:
         emoji = {"unused": "🟢", "joined": "🎉", "invalid": "❌"}.get(c["status"], "⚪")
-        line = f"{emoji} `#{c['id']}` **{c['name']}** — {c['status']}"
+        st_es = {"unused": "disponible", "joined": "unida", "invalid": "inválida"}.get(c["status"], c["status"])
+        line = f"{emoji} `#{c['id']}` **{c['name']}** — {st_es}"
         if c.get("account_email"): line += f" · `{c['account_email']}`"
         if c.get("account_country"): line += f" · 🌍 `{c['account_country']}`"
         if c.get("account_product"): line += f" · 🎫 `{c['account_product']}`"
         lines.append(line)
-    await interaction.response.send_message(
-        embed=discord.Embed(title=f"Cookie Vault ({len(items)})", description="\n".join(lines), color=0x1DB954),
-        ephemeral=True)
+    disponibles = sum(1 for c in items if c["status"] == "unused")
+    return discord.Embed(
+        title=f"🗂️ Vault de Cookies ({len(items)})",
+        description="\n".join(lines) + f"\n\n**Disponibles para join:** {disponibles}",
+        color=0x1DB954)
 
-@tree.command(name="removecookie", description="Remove a cookie")
-async def removecookie(interaction: discord.Interaction, id: int):
-    delete_cookie(id)
-    await interaction.response.send_message(f"🗑️ Cookie #{id} removed.", ephemeral=True)
+# --- Modal: Agregar cookie ---
+class ModalAddCookie(discord.ui.Modal, title="➕ Agregar Cookie de Spotify"):
+    name_input = discord.ui.TextInput(label="Nombre", placeholder="acc1", max_length=64)
+    cookie_input = discord.ui.TextInput(
+        label="Cookie (Netscape / JSON / sp_dc=...; sp_key=...)",
+        style=discord.TextStyle.paragraph, max_length=4000)
 
-@tree.command(name="cleaninvalid", description="Delete all invalid cookies")
-async def cleaninvalid(interaction: discord.Interaction):
-    n = clean_invalid()
-    await interaction.response.send_message(f"🧹 Removed {n} invalid cookies.", ephemeral=True)
+    async def on_submit(self, interaction: discord.Interaction):
+        cookies = parse_cookies(self.cookie_input.value)
+        if not cookies:
+            await interaction.response.send_message("❌ No se pudo interpretar la cookie.", ephemeral=True); return
+        ok, info = await fast_validate(cookies)
+        if not ok:
+            await interaction.response.send_message("❌ Cookie inválida (falló el token check).", ephemeral=True); return
+        cid = add_cookie(self.name_input.value.strip(), cookies,
+                         email=info.get("email"), country=info.get("country"),
+                         product=info.get("product"))
+        await interaction.response.send_message(
+            f"✅ Cookie `#{cid}` **{self.name_input.value}** agregada\n"
+            f"📧 `{info.get('email')}` · 🌍 `{info.get('country')}` · 🎫 `{info.get('product')}`",
+            ephemeral=True)
 
-@tree.command(name="checktoken", description="Fast validate a cookie (no browser)")
-async def checktoken(interaction: discord.Interaction, id: int):
-    await interaction.response.defer(thinking=True)
-    c = get_cookie(id)
-    if not c:
-        await interaction.followup.send(f"❌ Cookie #{id} not found."); return
-    cookies = json.loads(c["cookies_json"])
-    ok, info = await fast_validate(cookies)
-    if not ok:
-        mark_invalid(id)
-        await interaction.followup.send(f"🚫 Cookie #{id} `{c['name']}` is INVALID (token check failed)."); return
-    update_account_info(id, email=info.get("email"), country=info.get("country"), product=info.get("product"))
-    embed = discord.Embed(title=f"✅ Cookie #{id} — ALIVE", color=0x1DB954)
-    embed.add_field(name="Email", value=info.get("email") or "N/A", inline=True)
-    embed.add_field(name="Country", value=info.get("country") or "N/A", inline=True)
-    embed.add_field(name="Product", value=info.get("product") or "N/A", inline=True)
-    if info.get("display_name"): embed.add_field(name="Name", value=info["display_name"], inline=True)
-    if info.get("id"): embed.add_field(name="User ID", value=info["id"], inline=True)
-    if info.get("token_exp_ms"):
-        embed.add_field(name="Token exp", value=f"<t:{int(info['token_exp_ms']/1000)}:R>", inline=True)
-    await interaction.followup.send(embed=embed)
+# --- Modal: Chequear link individual ---
+class ModalCheckLink(discord.ui.Modal, title="🔗 Chequear un Link"):
+    url_input = discord.ui.TextInput(
+        label="URL de invitación",
+        placeholder="https://www.spotify.com/family/join/invite/...",
+        max_length=500)
+    addr_input = discord.ui.TextInput(
+        label="Dirección (opcional)",
+        placeholder="Si el link la pide, pégala aquí",
+        required=False, max_length=500)
 
-@tree.command(name="info", description="Show account info from a cookie")
-async def info_cmd(interaction: discord.Interaction, id: int):
-    await interaction.response.defer(thinking=True)
-    c = get_cookie(id)
-    if not c:
-        await interaction.followup.send(f"❌ Cookie #{id} not found."); return
-    cookies = json.loads(c["cookies_json"])
-    ok, info = await fast_validate(cookies)
-    if not ok:
-        mark_invalid(id)
-        await interaction.followup.send(f"🚫 Cookie #{id} invalid."); return
-    update_account_info(id, email=info.get("email"), country=info.get("country"), product=info.get("product"))
-    embed = discord.Embed(title=f"👤 Account info — `{c['name']}`", color=0x1DB954)
-    embed.add_field(name="Email", value=info.get("email") or "N/A", inline=True)
-    embed.add_field(name="Country", value=info.get("country") or "N/A", inline=True)
-    embed.add_field(name="Product", value=info.get("product") or "N/A", inline=True)
-    embed.add_field(name="Display name", value=info.get("display_name") or "N/A", inline=True)
-    embed.add_field(name="User ID", value=info.get("id") or "N/A", inline=True)
-    embed.add_field(name="Status", value=c.get("status") or "?", inline=True)
-    if c.get("joined_url"): embed.add_field(name="Joined URL", value=f"```{c['joined_url'][:180]}```", inline=False)
-    await interaction.followup.send(embed=embed)
+    async def on_submit(self, interaction: discord.Interaction):
+        await interaction.response.defer(thinking=True)
+        cookies = available_cookies()
+        if not cookies:
+            await interaction.followup.send("❌ No hay cookies disponibles. Agrega una primero."); return
+        browser = await get_browser()
+        for c in cookies:
+            async with _sem:
+                r = await check_link(browser, c["cookies"], self.url_input.value.strip(),
+                                     address=self.addr_input.value.strip() or None)
+            if r["status"] == "joined":
+                mark_joined(c["id"], self.url_input.value.strip(), r.get("account"),
+                            r.get("country"), r.get("product"))
+                save_hit(c["id"], self.url_input.value.strip(), "joined", r.get("plan"),
+                         r.get("account"), r.get("detail", ""))
+                await notify_hit(c["id"], c["name"], self.url_input.value.strip(), r,
+                                 source_user=interaction.user)
+                await interaction.followup.send(f"🎉 Unida con `{c['name']}`. Hit enviado al DM.")
+                return
+            if r["status"] in ("full", "expired", "already_member", "cant_join",
+                               "twelve_month", "qr_required", "country_mismatch"):
+                await interaction.followup.send(
+                    embed=build_embed(c["id"], c["name"], self.url_input.value.strip(), r))
+                return
+            if r["status"] == "invalid_cookie":
+                mark_invalid(c["id"]); continue
+        await interaction.followup.send("Ninguna cookie pudo unirse (inválidas o fallaron).")
 
-@tree.command(name="checklink", description="Check one invite link (uses first available cookie)")
-async def checklink(interaction: discord.Interaction, url: str, address: str = ""):
-    await interaction.response.defer(thinking=True)
+# --- Modal: Info de cookie ---
+class ModalInfoCookie(discord.ui.Modal, title="🔍 Info de Cookie"):
+    id_input = discord.ui.TextInput(label="ID de la cookie", placeholder="1", max_length=10)
+
+    async def on_submit(self, interaction: discord.Interaction):
+        await interaction.response.defer(thinking=True)
+        try:
+            cid = int(self.id_input.value.strip())
+        except ValueError:
+            await interaction.followup.send("❌ ID inválido."); return
+        c = get_cookie(cid)
+        if not c:
+            await interaction.followup.send(f"❌ No existe la cookie #{cid}."); return
+        cookies = json.loads(c["cookies_json"])
+        ok, info = await fast_validate(cookies)
+        if not ok:
+            mark_invalid(cid)
+            await interaction.followup.send(f"🚫 Cookie #{cid} inválida."); return
+        update_account_info(cid, email=info.get("email"), country=info.get("country"),
+                            product=info.get("product"))
+        embed = discord.Embed(title=f"👤 Info — `{c['name']}`", color=0x1DB954)
+        embed.add_field(name="Email", value=info.get("email") or "N/A", inline=True)
+        embed.add_field(name="País", value=info.get("country") or "N/A", inline=True)
+        embed.add_field(name="Producto", value=info.get("product") or "N/A", inline=True)
+        embed.add_field(name="Nombre", value=info.get("display_name") or "N/A", inline=True)
+        embed.add_field(name="Estado", value=c.get("status") or "?", inline=True)
+        if c.get("joined_url"):
+            embed.add_field(name="URL unida", value=f"```{c['joined_url'][:180]}```", inline=False)
+        await interaction.followup.send(embed=embed)
+
+# --- View principal del panel ---
+class PanelView(discord.ui.View):
+    def __init__(self):
+        super().__init__(timeout=None)  # persistente
+
+    @discord.ui.button(label="➕ Agregar Cookie", style=discord.ButtonStyle.success, custom_id="panel_addcookie")
+    async def btn_addcookie(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await interaction.response.send_modal(ModalAddCookie())
+
+    @discord.ui.button(label="📋 Ver Vault", style=discord.ButtonStyle.primary, custom_id="panel_vault")
+    async def btn_vault(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await interaction.response.send_message(embed=build_vault_embed(), ephemeral=True)
+
+    @discord.ui.button(label="🔗 Chequear Link", style=discord.ButtonStyle.primary, custom_id="panel_checklink")
+    async def btn_checklink(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await interaction.response.send_modal(ModalCheckLink())
+
+    @discord.ui.button(label="📄 Chequear Archivo", style=discord.ButtonStyle.primary, custom_id="panel_checkfile")
+    async def btn_checkfile(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await interaction.response.send_message(
+            "📄 **Envía ahora el archivo `.txt`** con los links `Link:` + `Address:` en este canal. "
+            "El bot lo procesará en cuanto lo reciba.", ephemeral=True)
+        # Marca al usuario en un dict para capturar su próximo archivo
+        pending_files[interaction.user.id] = interaction.channel_id
+
+    @discord.ui.button(label="🔍 Info Cookie", style=discord.ButtonStyle.secondary, custom_id="panel_info")
+    async def btn_info(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await interaction.response.send_modal(ModalInfoCookie())
+
+    @discord.ui.button(label="🧹 Limpiar Inválidas", style=discord.ButtonStyle.danger, custom_id="panel_clean")
+    async def btn_clean(self, interaction: discord.Interaction, button: discord.ui.Button):
+        n = clean_invalid()
+        await interaction.response.send_message(f"🧹 Se eliminaron {n} cookies inválidas.", ephemeral=True)
+
+    @discord.ui.button(label="🔄 Actualizar", style=discord.ButtonStyle.secondary, custom_id="panel_refresh", row=1)
+    async def btn_refresh(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await interaction.response.send_message(embed=build_vault_embed(), ephemeral=True)
+
+# dict: user_id → channel_id pendiente de archivo
+pending_files: dict[int, int] = {}
+
+# ---------------------------------------------------------------------------
+# PROCESAR ARCHIVO (Link:/Address:)
+# ---------------------------------------------------------------------------
+async def process_links_file(interaction: discord.Interaction, raw_text: str):
     cookies = available_cookies()
     if not cookies:
-        await interaction.followup.send("❌ No available cookies. Use `/addcookie`."); return
-    browser = await get_browser()
-    for c in cookies:
-        async with _sem:
-            r = await check_link(browser, c["cookies"], url, address=address or None)
-        if r["status"] == "joined":
-            mark_joined(c["id"], url, r.get("account"), r.get("country"), r.get("product"))
-            save_hit(c["id"], url, "joined", r.get("plan"), r.get("account"), r.get("detail", ""))
-            await notify_hit(c["id"], c["name"], url, r, source_user=interaction.user)
-            await interaction.followup.send(f"🎉 Joined with `{c['name']}`. Hit sent to DM.")
-            return
-        if r["status"] in ("full", "expired", "already_member", "cant_join", "twelve_month", "qr_required", "country_mismatch"):
-            await interaction.followup.send(embed=build_embed(c["id"], c["name"], url, r))
-            return
-        if r["status"] == "invalid_cookie":
-            mark_invalid(c["id"])
-            continue
-    await interaction.followup.send("No cookie could join (all invalid or failed).")
+        await interaction.followup.send("❌ No hay cookies disponibles."); return
 
-@tree.command(name="checklinks", description="Check links from a txt file (Link:/Address: format)")
-async def checklinks(interaction: discord.Interaction, file: discord.Attachment):
-    await interaction.response.defer(thinking=True)
-    cookies = available_cookies()
-    if not cookies:
-        await interaction.followup.send("❌ No available cookies. Use `/addcookie`."); return
-
-    raw = (await file.read()).decode("utf-8", errors="ignore")
-    entries, link, addr, country = [], None, None, None
-    for line in raw.splitlines():
+    entries, link, addr = [], None, None
+    for line in raw_text.splitlines():
         line = line.strip()
         if not line: continue
         m = re.search(r"https://www\.spotify\.com/family/join/invite/[A-Za-z0-9]+/?", line)
         if m:
-            if link: entries.append((link, addr, country))
-            link, addr, country = m.group(0), None, None
+            if link: entries.append((link, addr))
+            link, addr = m.group(0), None
         elif "Address:" in line:
             addr = line.split("Address:", 1)[1].strip()
-        elif "Country:" in line or "Region:" in line:
-            country = line.split(":", 1)[1].strip()
-    if link: entries.append((link, addr, country))
+            if addr.lower() in ("not found", "n/a", "unknown", ""):
+                addr = None
+    if link: entries.append((link, addr))
     if not entries:
-        await interaction.followup.send("❌ No Spotify Family links found in file."); return
+        await interaction.followup.send("❌ No se encontraron links de Spotify Family en el archivo."); return
 
     browser = await get_browser()
     available = list(cookies)
     joined, summary = 0, []
 
-    for idx, (url, add, ctry) in enumerate(entries, 1):
+    for idx, (url, add) in enumerate(entries, 1):
         if not available:
-            summary.append(f"⚠️ Ran out of cookies at #{idx}"); break
+            summary.append(f"⚠️ Se acabaron las cookies en #{idx}"); break
         for c in list(available):
             async with _sem:
                 r = await check_link(browser, c["cookies"], url, address=add)
@@ -629,9 +643,10 @@ async def checklinks(interaction: discord.Interaction, file: discord.Attachment)
                 save_hit(c["id"], url, "joined", r.get("plan"), r.get("account"), r.get("detail", ""))
                 await notify_hit(c["id"], c["name"], url, r, source_user=interaction.user)
                 available.remove(c); joined += 1
-                summary.append(f"🎉 #{idx} joined by `{c['name']}`")
+                summary.append(f"🎉 #{idx} unida por `{c['name']}`")
                 break
-            elif st in ("full", "expired", "already_member", "cant_join", "twelve_month", "qr_required", "country_mismatch"):
+            elif st in ("full", "expired", "already_member", "cant_join",
+                        "twelve_month", "qr_required", "country_mismatch"):
                 summary.append(f"{STATUS_EMOJI[st]} #{idx} {st}")
                 break
             elif st == "invalid_cookie":
@@ -640,54 +655,67 @@ async def checklinks(interaction: discord.Interaction, file: discord.Attachment)
                 continue
 
     embed = discord.Embed(
-        title=f"🎵 Check complete — {joined}/{len(entries)} joined",
-        description="\n".join(summary[:25]) + ("\n... truncated" if len(summary) > 25 else ""),
+        title=f"🎵 Chequeo completo — {joined}/{len(entries)} unidas",
+        description="\n".join(summary[:25]) + ("\n... truncado" if len(summary) > 25 else ""),
         color=0x1DB954 if joined else 0x6B7280)
     await interaction.followup.send(embed=embed)
 
-@tree.command(name="batch", description="Upload ZIP with .txt cookies and validate all fast")
-async def batch(interaction: discord.Interaction, file: discord.Attachment):
-    await interaction.response.defer(thinking=True)
-    raw = await file.read()
-    try:
-        z = zipfile.ZipFile(io.BytesIO(raw))
-    except Exception as e:
-        await interaction.followup.send(f"❌ Invalid ZIP: {e}"); return
-
-    valid, invalid, lines = 0, 0, []
-    for info in z.infolist():
-        if ".." in info.filename or info.filename.startswith("/"):
-            continue
-        if not info.filename.lower().endswith((".txt", ".json")):
-            continue
-        try:
-            txt = z.read(info).decode("utf-8", errors="ignore")
-        except Exception:
-            continue
-        cookies = parse_cookies(txt)
-        if not cookies:
-            continue
-        ok, inf = await fast_validate(cookies)
-        if ok:
-            cid = add_cookie(Path(info.filename).stem[:60], cookies,
-                             email=inf.get("email"), country=inf.get("country"), product=inf.get("product"))
-            valid += 1
-            lines.append(f"✅ `#{cid}` {inf.get('email')} · {inf.get('country')} · {inf.get('product')}")
-        else:
-            invalid += 1
-            lines.append(f"❌ {info.filename} (invalid)")
-
+# ---------------------------------------------------------------------------
+# COMANDOS SLASH (solo /panel)
+# ---------------------------------------------------------------------------
+def panel_embed():
     embed = discord.Embed(
-        title=f"📦 Batch — {valid} valid / {invalid} invalid",
-        description="\n".join(lines[:25]) + ("\n... truncated" if len(lines) > 25 else ""),
-        color=0x1DB954 if valid else 0xF87171)
-    await interaction.followup.send(embed=embed)
+        title="🎵 Panel de Spotify Family",
+        description=(
+            "Usa los botones para gestionar cookies y chequear links.\n\n"
+            "**➕ Agregar Cookie** — pega una cookie (Netscape/JSON/blob)\n"
+            "**📋 Ver Vault** — lista de cookies guardadas\n"
+            "**🔗 Chequear Link** — prueba un link con la primera cookie disponible\n"
+            "**📄 Chequear Archivo** — sube un `.txt` con `Link:` + `Address:`\n"
+            "**🔍 Info Cookie** — detalles de una cookie por ID\n"
+            "**🧹 Limpiar Inválidas** — borra cookies muertas\n"
+            "**🔄 Actualizar** — refresca el vault"
+        ),
+        color=0x1DB954)
+    embed.set_footer(text="Bot de Spotify Family · Panel en español")
+    return embed
 
+@tree.command(name="panel", description="Abre el panel de botones")
+async def panel_cmd(interaction: discord.Interaction):
+    await interaction.response.send_message(embed=panel_embed(), view=PanelView(), ephemeral=False)
+
+# ---------------------------------------------------------------------------
+# EVENTOS
+# ---------------------------------------------------------------------------
 @bot.event
 async def on_ready():
     init_db()
     await tree.sync()
-    log.info(f"✅ Bot ready as {bot.user}")
+    bot.add_view(PanelView())  # re-registra la view persistente
+    log.info(f"✅ Bot listo como {bot.user}")
+
+@bot.event
+async def on_message(message: discord.Message):
+    if message.author.bot: return
+    # Si el usuario activó "Chequear Archivo", capturamos su siguiente mensaje con adjunto
+    if message.author.id in pending_files and message.attachments:
+        cid = pending_files.pop(message.author.id)
+        att = message.attachments[0]
+        if not att.filename.lower().endswith((".txt", ".json")):
+            await message.channel.send("❌ Solo acepto archivos `.txt` o `.json`."); return
+        try:
+            raw = (await att.read()).decode("utf-8", errors="ignore")
+        except Exception as e:
+            await message.channel.send(f"❌ Error leyendo archivo: {e}"); return
+
+        class FakeInteraction:
+            user = message.author
+            async def followup_send(self, *args, **kwargs):
+                await message.channel.send(*args, **kwargs)
+        fi = FakeInteraction()
+        fi.followup = type("F", (), {"send": lambda self, *a, **k: message.channel.send(*a, **k)})()
+        await process_links_file(fi, raw)
+    await bot.process_commands(message)
 
 if __name__ == "__main__":
     bot.run(TOKEN)
